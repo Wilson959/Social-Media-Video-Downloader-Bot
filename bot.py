@@ -33,6 +33,17 @@ from dotenv import load_dotenv
 # ============================================================================
 # config.py
 # ============================================================================
+_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+_API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _normalize_credentials_from_env() -> tuple[str, str, str]:
+    bot_token = re.sub(r"\s+", "", os.getenv("BOT_TOKEN") or "")
+    api_id_raw = re.sub(r"\s+", "", os.getenv("API_ID") or "")
+    api_hash = re.sub(r"\s+", "", os.getenv("API_HASH") or "")
+    return bot_token, api_id_raw, api_hash
+
+
 def _parse_int_set(raw: str | None) -> set[int]:
     if not raw:
         return set()
@@ -167,19 +178,17 @@ class BotConfig:
 
     @classmethod
     def from_env(cls) -> "BotConfig":
-        bot_token = (os.getenv("BOT_TOKEN") or "").strip()
-        api_hash = (os.getenv("API_HASH") or "").strip()
-        api_id_raw = (os.getenv("API_ID") or "").strip()
+        bot_token, api_id_raw, api_hash = _normalize_credentials_from_env()
 
         errors: list[str] = []
-        if not bot_token:
-            errors.append("BOT_TOKEN is required")
-        if not api_hash:
-            errors.append("API_HASH is required")
+        if not _TOKEN_RE.match(bot_token):
+            errors.append("BOT_TOKEN format is invalid")
         if not api_id_raw.isdigit() or int(api_id_raw) <= 0:
             errors.append("API_ID must be a positive integer")
+        if not _API_HASH_RE.match(api_hash):
+            errors.append("API_HASH must be a 32-hex string")
 
-        max_mb_raw = (os.getenv("MAX_FILE_SIZE_MB") or "1900").strip()
+        max_mb_raw = re.sub(r"\s+", "", os.getenv("MAX_FILE_SIZE_MB") or "1900")
         max_mb = int(max_mb_raw) if max_mb_raw.isdigit() and int(max_mb_raw) > 0 else 1900
 
         if errors:
@@ -954,7 +963,7 @@ async def sync_bot_commands(
     method_name = (os.getenv("CBGRAM_SET_COMMANDS_METHOD") or "").strip()
     if not method_name:
         logger.info(
-            "Bot command sync disabled until CBGRAM_SET_COMMANDS_METHOD is verified for your cbgram wheel (%d commands queued).",
+            "Bot command sync disabled until CBGRAM_SET_COMMANDS_METHOD is verified (%d commands queued).",
             len(commands),
         )
         return False
@@ -978,7 +987,9 @@ async def sync_bot_commands(
 
 
 async def _start_client_if_supported(client: Any, logger: logging.Logger) -> bool:
-    public_methods = [name for name in dir(client) if not name.startswith("_") and callable(getattr(client, name, None))]
+    public_methods = [
+        name for name in dir(client) if not name.startswith("_") and callable(getattr(client, name, None))
+    ]
     logger.info("CBGram client public methods: %s", ", ".join(public_methods[:40]))
     for method_name in ("start", "connect"):
         method = getattr(client, method_name, None)
@@ -1028,6 +1039,84 @@ def _start_optional_health_server(logger: logging.Logger) -> http.server.Threadi
     thread.start()
     logger.info("Bound optional health server on 0.0.0.0:%d", port)
     return server
+
+
+async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: str) -> str:
+    if not ctx.guard.is_authorized(user_id):
+        return "Access denied for this account."
+
+    allowed, wait_sec = ctx.guard.check_rate_limit(user_id)
+    if not allowed:
+        return f"Rate limit active. Retry in {wait_sec:.1f}s."
+
+    ok, slug, reason = validate_media_url(raw_url)
+    if not ok or not slug:
+        return f"Invalid URL: {reason}"
+
+    if not await ctx.tasks.acquire_user_slot(user_id):
+        return "You already have an active download in progress."
+
+    workspace = ctx.storage.create_job_workspace(user_id, slug)
+    started_at = time.monotonic()
+
+    try:
+        async with ctx.tasks.download_sem:
+            def _on_progress(payload: dict) -> None:
+                downloaded = int(payload.get("downloaded_bytes") or 0)
+                total = payload.get("total_bytes") or payload.get("total_bytes_estimate")
+                eta = payload.get("eta")
+                _ = format_download_progress(
+                    title=slug,
+                    quality="best",
+                    resolution="source",
+                    fmt="mp4",
+                    downloaded_bytes=downloaded,
+                    total_bytes=int(total) if total else None,
+                    started_at=started_at,
+                    eta_sec=float(eta) if eta is not None else None,
+                )
+
+            result = await ctx.downloader.download_media(
+                url=raw_url.strip(),
+                slug=slug,
+                output_dir=workspace.download_dir,
+                thumb_dir=workspace.thumbnail_dir,
+                progress_cb=_on_progress,
+            )
+
+        workspace.artifacts.append(result.media_path)
+        if result.thumbnail_path:
+            workspace.artifacts.append(result.thumbnail_path)
+
+        caption = format_completion_message(
+            filename=result.media_path.name,
+            resolution=f"{result.probe.width}x{result.probe.height}",
+            filesize_bytes=result.probe.size_bytes,
+            duration_sec=result.probe.duration_sec,
+            fmt=result.probe.container,
+        )
+
+        async with ctx.tasks.upload_sem:
+            await ctx.transfer.upload_reel(
+                chat_id=chat_id,
+                media_path=result.media_path,
+                probe=result.probe,
+                caption=caption,
+                thumbnail_path=result.thumbnail_path,
+            )
+
+        await ctx.db.record_completion(user_id, slug, result.probe.size_bytes)
+        return caption
+    except NotImplementedError as exc:
+        await ctx.db.record_failure(user_id, slug, str(exc))
+        return "Download succeeded and passed FFprobe, but MTProto upload is gated until CBGram signatures are verified."
+    except Exception as exc:
+        ctx.logger.exception("Media job failed for user=%s slug=%s", user_id, slug)
+        await ctx.db.record_failure(user_id, slug, type(exc).__name__)
+        return f"Processing failed: {type(exc).__name__}"
+    finally:
+        await ctx.tasks.release_user_slot(user_id)
+        ctx.storage.cleanup_workspace(workspace, ctx.logger)
 
 
 def register_handlers(client: object, ctx: BotContext) -> None:
