@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from cbgram import Client, filters
 from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.errors import FloodWait
 from yt_dlp import YoutubeDL
 
 load_dotenv()
@@ -507,8 +508,40 @@ async def url_handler(client, message):
 def main():
     print(render_report(), flush=True)
     log.info("Starting %s", BOT_NAME)
-    # CBGram's run() manages the event loop and graceful client lifecycle.
-    app.run()
+
+    # This bot uses Telegram long polling and does not expose an HTTP port.
+    # On Render it must run as a Background Worker, not a Web Service.
+    if os.getenv("RENDER", "").lower() == "true" and os.getenv("RENDER_SERVICE_TYPE", "").lower() == "web":
+        log.warning(
+            "Render reports service type=web. This bot is a long-polling worker; "
+            "change the Render service to Background Worker."
+        )
+
+    # Telegram can temporarily rate-limit bot authorization (FLOOD_WAIT_X).
+    # Do not restart rapidly: disconnect any half-open session, wait the full
+    # server-specified interval, then retry. Once authorized, app.run() owns
+    # the normal polling and shutdown lifecycle.
+    while True:
+        try:
+            app.run()
+            break
+        except FloodWait as exc:
+            wait_seconds = max(
+                int(getattr(exc, "value", 0) or getattr(exc, "x", 0) or 1), 1
+            )
+            log.error(
+                "Telegram authorization rate-limited this bot (FLOOD_WAIT). "
+                "Waiting %s seconds before retrying; do not restart the service.",
+                wait_seconds,
+            )
+            try:
+                loop = asyncio.get_event_loop()
+                if getattr(app, "is_connected", False):
+                    loop.run_until_complete(app.disconnect())
+            except Exception as cleanup_exc:
+                log.warning("Session cleanup after FloodWait was skipped: %s", cleanup_exc)
+            time.sleep(wait_seconds + 3)
+            log.info("Telegram wait elapsed; retrying bot authorization.")
 
 
 if __name__ == "__main__":
