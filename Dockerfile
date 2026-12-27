@@ -20,7 +20,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-COPY --chown=botuser:botuser . .
+COPY --chown=botuser:botuser bot.py ./
 
 RUN mkdir -p \
     /app/data/sessions \
@@ -35,4 +35,4 @@ USER botuser
 
 STOPSIGNAL SIGTERM
 
-CMD ["python", "-u", "main.py"]
+CMD ["python", "-u", "bot.py"]
