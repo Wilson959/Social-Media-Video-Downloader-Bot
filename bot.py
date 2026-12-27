@@ -172,18 +172,37 @@ def render_report() -> str:
 # ----------------------------- Downloader ---------------------------------
 
 INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
-INSTAGRAM_PATH = re.compile(r"^/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?$")
+# Instagram share URLs are short redirect links, e.g. /share/GKbCPRXXy.
+# Keep the accepted paths narrow; yt-dlp follows Instagram's redirect to the
+# underlying Reel/post when the link is publicly or otherwise legitimately
+# accessible to the configured downloader session.
+INSTAGRAM_PATH = re.compile(
+    r"^/(?:reel|reels|p|tv|share)/[A-Za-z0-9_-]+/?$",
+    re.IGNORECASE,
+)
 
 
 def validate_instagram_url(value: str) -> str:
-    value = value.strip()
+    value = value.strip().strip("<>\"'")
+    # Remove common punctuation copied after a URL in a sentence.
+    value = value.rstrip(".,;!?)\\]")
     parsed = urlparse(value)
     if parsed.scheme not in {"http", "https"}:
-        raise ValueError("Send a complete https://www.instagram.com/reel/... URL.")
+        raise ValueError(
+            "Send a complete Instagram URL, such as "
+            "https://www.instagram.com/share/CODE"
+        )
     if (parsed.hostname or "").lower() not in INSTAGRAM_HOSTS:
         raise ValueError("Only Instagram URLs are accepted.")
-    if not INSTAGRAM_PATH.match(parsed.path):
-        raise ValueError("URL must point to an Instagram Reel, post or video.")
+    if parsed.username or parsed.password or parsed.port not in (None, 80, 443):
+        raise ValueError("Instagram URL contains an unsupported authority or port.")
+    if not INSTAGRAM_PATH.fullmatch(parsed.path):
+        raise ValueError(
+            "Unsupported Instagram link. Send a /share/, /reel/, /reels/, /p/ "
+            "or /tv/ URL."
+        )
+    # Preserve query parameters because Instagram share links may need them
+    # for redirect resolution. Fragments are not sent to the server.
     return value
 
 
