@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
 import importlib
 import ipaddress
 import json
@@ -13,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -998,27 +1000,29 @@ async def sync_bot_commands(
     logger: logging.Logger,
     commands: tuple[BotCommandSpec, ...] = DEFAULT_BOT_COMMANDS,
 ) -> bool:
-    setter = getattr(client, "set_bot_commands", None)
-    if not callable(setter):
-        logger.warning(
-            "Automatic bot command sync skipped: cbgram.Client.set_bot_commands is unverified on this wheel (%d commands queued).",
-            len(commands),
-        )
-        return False
+    for attr in ("set_bot_commands", "setBotCommands"):
+        setter = getattr(client, attr, None)
+        if callable(setter):
+            try:
+                payload = [{"command": c.command, "description": c.description} for c in commands]
+                result = setter(payload)
+                if hasattr(result, "__await__"):
+                    await result
+                logger.info("Synced %d bot commands via %s.", len(commands), attr)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "Bot command sync via %s failed (%s); verify BotCommand schema for your cbgram build.",
+                    attr,
+                    type(exc).__name__,
+                )
+                return False
 
-    try:
-        payload = [{"command": c.command, "description": c.description} for c in commands]
-        result = setter(payload)
-        if hasattr(result, "__await__"):
-            await result
-        logger.info("Synced %d bot commands via cbgram client.", len(commands))
-        return True
-    except Exception as exc:
-        logger.warning(
-            "Bot command sync failed (%s); verify BotCommand schema for your cbgram build.",
-            type(exc).__name__,
-        )
-        return False
+    logger.info(
+        "Bot command sync skipped: no callable command setter on cbgram.Client in this build (%d commands queued).",
+        len(commands),
+    )
+    return False
 
 
 async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: str) -> str:
@@ -1104,8 +1108,35 @@ def register_handlers(client: object, ctx: BotContext) -> None:
 
 
 # ============================================================================
-# Entrypoint
+# Optional Render Web Service port binding & Entrypoint
 # ============================================================================
+def _start_optional_health_server(logger: logging.Logger) -> http.server.ThreadingHTTPServer | None:
+    bind_flag = (os.getenv("RENDER_PORT_BIND") or "").strip().lower() in {"1", "true", "yes", "on"}
+    port_raw = (os.getenv("PORT") or "").strip()
+    if not (bind_flag or port_raw):
+        return None
+
+    port = int(port_raw) if port_raw.isdigit() and int(port_raw) > 0 else 10000
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, name="render-health-http", daemon=True)
+    thread.start()
+    logger.info("Bound optional health server on 0.0.0.0:%d", port)
+    return server
+
+
 async def run() -> None:
     load_dotenv()
     config = BotConfig.from_env()
@@ -1163,10 +1194,14 @@ async def run() -> None:
     register_handlers(client, ctx)
     await sync_bot_commands(client, logger)
 
+    health_server = _start_optional_health_server(logger)
     try:
         await stop_event.wait()
     finally:
         logger.info("Shutting down cleanly...")
+        if health_server is not None:
+            health_server.shutdown()
+            health_server.server_close()
         await db.close()
 
 
