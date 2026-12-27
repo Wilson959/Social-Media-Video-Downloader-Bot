@@ -2,5 +2,4 @@ cbgram>=3.1.10
 cbcrypto>=0.8.3
 yt-dlp>=2025.1.15
 python-dotenv>=1.0.1
-aiofiles>=24.1.0
 aiosqlite>=0.20.0
