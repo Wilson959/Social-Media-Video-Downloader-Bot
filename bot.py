@@ -2584,6 +2584,9 @@ def run_selftest() -> int:
                     "config dirs created",
                     cfg.download_dir.is_dir() and cfg.log_dir.is_dir(),
                 )
+    except Exception as exc:  # FIX: close the try/except so the module parses
+        print(f"[FAIL] selftest setup error: {type(exc).__name__}: {exc}")
+        return 1
 
     failed = [item for item in results if not item[1]]
     for name, passed, detail in results:
