@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import asyncio
 import http.server
 import importlib
@@ -416,10 +415,6 @@ def validate_media_url(raw_url: str) -> tuple[bool, str | None, str]:
     return True, slug, "ok"
 
 
-def validate_instagram_reel_url(raw_url: str) -> tuple[bool, str | None, str]:
-    return validate_media_url(raw_url)
-
-
 def sanitize_filename(name: str, fallback: str = "media", max_len: int = 96) -> str:
     path_name = name.replace("\\", "_").replace("/", "_")
     sanitized = _UNSAFE_FILENAME_CHARS.sub("_", path_name).strip("._")
@@ -518,15 +513,6 @@ class Database:
             (user_id, shortcode, error_message[:500]),
         )
         await self._conn.commit()
-
-    async def get_stats(self) -> tuple[int, int, int]:
-        if self._conn is None:
-            raise RuntimeError("Database is not connected")
-        async with self._conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(downloads_count), 0), COALESCE(SUM(bytes_transferred), 0) FROM users"
-        ) as cur:
-            row = await cur.fetchone()
-            return int(row[0]), int(row[1]), int(row[2])
 
 
 # ============================================================================
@@ -865,8 +851,7 @@ class TelegramTransferEngine:
         _ = (chat_id, probe, caption, thumbnail_path, force_document, progress_cb)
         raise NotImplementedError(
             "CBGram MTProto upload call is gated pending API verification. "
-            "Inspect cbgram.Client.send_video / send_document and cbgram file types "
-            "in your target container before enabling live delivery."
+            "Inspect cbgram.Client upload methods in your target container before enabling live delivery."
         )
 
 
@@ -892,42 +877,6 @@ class AccessGuard:
             return False, self.config.rate_limit_seconds - elapsed
         self._last_request[user_id] = now
         return True, 0.0
-
-
-def build_start_keyboard() -> Any:
-    exports = inspect_cbgram_exports()
-    markup_cls = exports["inline_markup"]
-    button_cls = exports["inline_button"]
-    if markup_cls is None or button_cls is None:
-        return None
-    return markup_cls(
-        [
-            [
-                button_cls("📥 Download Media", callback_data="menu:download"),
-                button_cls("⚙️ Settings", callback_data="menu:settings"),
-            ],
-            [
-                button_cls("📊 Statistics", callback_data="menu:stats"),
-                button_cls("❓ Help", callback_data="menu:help"),
-            ],
-        ]
-    )
-
-
-def build_completion_keyboard() -> Any:
-    exports = inspect_cbgram_exports()
-    markup_cls = exports["inline_markup"]
-    button_cls = exports["inline_button"]
-    if markup_cls is None or button_cls is None:
-        return None
-    return markup_cls(
-        [
-            [
-                button_cls("📥 Another URL", callback_data="menu:download"),
-                button_cls("📊 Statistics", callback_data="menu:stats"),
-            ]
-        ]
-    )
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -1018,11 +967,59 @@ async def sync_bot_commands(
                 )
                 return False
 
-    logger.info(
-        "Bot command sync skipped: no callable command setter on cbgram.Client in this build (%d commands queued).",
-        len(commands),
-    )
+    logger.info("Bot command sync skipped: no verified command setter on cbgram.Client.")
     return False
+
+
+async def _start_client_if_supported(client: Any, logger: logging.Logger) -> bool:
+    for method_name in ("start", "connect"):
+        method = getattr(client, method_name, None)
+        if callable(method):
+            res = method()
+            if hasattr(res, "__await__"):
+                await res
+            logger.info("Started CBGram client via %s().", method_name)
+            return True
+    logger.warning("CBGram client has no verified async start()/connect() hook in this build.")
+    return False
+
+
+async def _stop_client_if_supported(client: Any, logger: logging.Logger) -> None:
+    for method_name in ("stop", "disconnect"):
+        method = getattr(client, method_name, None)
+        if callable(method):
+            res = method()
+            if hasattr(res, "__await__"):
+                await res
+            logger.info("Stopped CBGram client via %s().", method_name)
+            return
+
+
+def _start_optional_health_server(logger: logging.Logger) -> http.server.ThreadingHTTPServer | None:
+    bind_flag = (os.getenv("RENDER_PORT_BIND") or "").strip().lower() in {"1", "true", "yes", "on"}
+    port_raw = (os.getenv("PORT") or "").strip()
+    if not (bind_flag or port_raw):
+        return None
+
+    port = int(port_raw) if port_raw.isdigit() and int(port_raw) > 0 else 10000
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, name="render-health-http", daemon=True)
+    thread.start()
+    logger.info("Bound optional health server on 0.0.0.0:%d", port)
+    return server
 
 
 async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: str) -> str:
@@ -1104,37 +1101,7 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
 
 
 def register_handlers(client: object, ctx: BotContext) -> None:
-    _ = (client, ctx, build_start_keyboard, build_completion_keyboard, asyncio)
-
-
-# ============================================================================
-# Optional Render Web Service port binding & Entrypoint
-# ============================================================================
-def _start_optional_health_server(logger: logging.Logger) -> http.server.ThreadingHTTPServer | None:
-    bind_flag = (os.getenv("RENDER_PORT_BIND") or "").strip().lower() in {"1", "true", "yes", "on"}
-    port_raw = (os.getenv("PORT") or "").strip()
-    if not (bind_flag or port_raw):
-        return None
-
-    port = int(port_raw) if port_raw.isdigit() and int(port_raw) > 0 else 10000
-
-    class _HealthHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = b"ok\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, name="render-health-http", daemon=True)
-    thread.start()
-    logger.info("Bound optional health server on 0.0.0.0:%d", port)
-    return server
+    _ = (client, ctx, asyncio)
 
 
 async def run() -> None:
@@ -1193,8 +1160,9 @@ async def run() -> None:
     )
     register_handlers(client, ctx)
     await sync_bot_commands(client, logger)
-
+    await _start_client_if_supported(client, logger)
     health_server = _start_optional_health_server(logger)
+
     try:
         await stop_event.wait()
     finally:
@@ -1202,6 +1170,7 @@ async def run() -> None:
         if health_server is not None:
             health_server.shutdown()
             health_server.server_close()
+        await _stop_client_if_supported(client, logger)
         await db.close()
 
 
