@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import asyncio
 import http.server
 import importlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -856,7 +858,7 @@ class TelegramTransferEngine:
 
 
 # ============================================================================
-# bot/filters.py, keyboards.py, progress.py, handlers.py
+# bot/filters.py, progress.py, handlers.py
 # ============================================================================
 class AccessGuard:
     def __init__(self, config: BotConfig) -> None:
@@ -949,29 +951,35 @@ async def sync_bot_commands(
     logger: logging.Logger,
     commands: tuple[BotCommandSpec, ...] = DEFAULT_BOT_COMMANDS,
 ) -> bool:
-    for attr in ("set_bot_commands", "setBotCommands"):
-        setter = getattr(client, attr, None)
-        if callable(setter):
-            try:
-                payload = [{"command": c.command, "description": c.description} for c in commands]
-                result = setter(payload)
-                if hasattr(result, "__await__"):
-                    await result
-                logger.info("Synced %d bot commands via %s.", len(commands), attr)
-                return True
-            except Exception as exc:
-                logger.warning(
-                    "Bot command sync via %s failed (%s); verify BotCommand schema for your cbgram build.",
-                    attr,
-                    type(exc).__name__,
-                )
-                return False
+    method_name = (os.getenv("CBGRAM_SET_COMMANDS_METHOD") or "").strip()
+    if not method_name:
+        logger.info(
+            "Bot command sync disabled until CBGRAM_SET_COMMANDS_METHOD is verified for your cbgram wheel (%d commands queued).",
+            len(commands),
+        )
+        return False
 
-    logger.info("Bot command sync skipped: no verified command setter on cbgram.Client.")
-    return False
+    setter = getattr(client, method_name, None)
+    if not callable(setter):
+        logger.warning("Configured CBGRAM_SET_COMMANDS_METHOD=%s is not callable on cbgram.Client.", method_name)
+        return False
+
+    try:
+        sig = inspect.signature(setter)
+        payload = [{"command": c.command, "description": c.description} for c in commands]
+        result = setter(payload) if len(sig.parameters) >= 1 else setter()
+        if hasattr(result, "__await__"):
+            await result
+        logger.info("Synced %d bot commands via %s.", len(commands), method_name)
+        return True
+    except Exception as exc:
+        logger.warning("Bot command sync via %s failed (%s).", method_name, type(exc).__name__)
+        return False
 
 
 async def _start_client_if_supported(client: Any, logger: logging.Logger) -> bool:
+    public_methods = [name for name in dir(client) if not name.startswith("_") and callable(getattr(client, name, None))]
+    logger.info("CBGram client public methods: %s", ", ".join(public_methods[:40]))
     for method_name in ("start", "connect"):
         method = getattr(client, method_name, None)
         if callable(method):
@@ -1020,84 +1028,6 @@ def _start_optional_health_server(logger: logging.Logger) -> http.server.Threadi
     thread.start()
     logger.info("Bound optional health server on 0.0.0.0:%d", port)
     return server
-
-
-async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: str) -> str:
-    if not ctx.guard.is_authorized(user_id):
-        return "Access denied for this account."
-
-    allowed, wait_sec = ctx.guard.check_rate_limit(user_id)
-    if not allowed:
-        return f"Rate limit active. Retry in {wait_sec:.1f}s."
-
-    ok, slug, reason = validate_media_url(raw_url)
-    if not ok or not slug:
-        return f"Invalid URL: {reason}"
-
-    if not await ctx.tasks.acquire_user_slot(user_id):
-        return "You already have an active download in progress."
-
-    workspace = ctx.storage.create_job_workspace(user_id, slug)
-    started_at = time.monotonic()
-
-    try:
-        async with ctx.tasks.download_sem:
-            def _on_progress(payload: dict) -> None:
-                downloaded = int(payload.get("downloaded_bytes") or 0)
-                total = payload.get("total_bytes") or payload.get("total_bytes_estimate")
-                eta = payload.get("eta")
-                _ = format_download_progress(
-                    title=slug,
-                    quality="best",
-                    resolution="source",
-                    fmt="mp4",
-                    downloaded_bytes=downloaded,
-                    total_bytes=int(total) if total else None,
-                    started_at=started_at,
-                    eta_sec=float(eta) if eta is not None else None,
-                )
-
-            result = await ctx.downloader.download_media(
-                url=raw_url.strip(),
-                slug=slug,
-                output_dir=workspace.download_dir,
-                thumb_dir=workspace.thumbnail_dir,
-                progress_cb=_on_progress,
-            )
-
-        workspace.artifacts.append(result.media_path)
-        if result.thumbnail_path:
-            workspace.artifacts.append(result.thumbnail_path)
-
-        caption = format_completion_message(
-            filename=result.media_path.name,
-            resolution=f"{result.probe.width}x{result.probe.height}",
-            filesize_bytes=result.probe.size_bytes,
-            duration_sec=result.probe.duration_sec,
-            fmt=result.probe.container,
-        )
-
-        async with ctx.tasks.upload_sem:
-            await ctx.transfer.upload_reel(
-                chat_id=chat_id,
-                media_path=result.media_path,
-                probe=result.probe,
-                caption=caption,
-                thumbnail_path=result.thumbnail_path,
-            )
-
-        await ctx.db.record_completion(user_id, slug, result.probe.size_bytes)
-        return caption
-    except NotImplementedError as exc:
-        await ctx.db.record_failure(user_id, slug, str(exc))
-        return "Download succeeded and passed FFprobe, but MTProto upload is gated until CBGram signatures are verified."
-    except Exception as exc:
-        ctx.logger.exception("Media job failed for user=%s slug=%s", user_id, slug)
-        await ctx.db.record_failure(user_id, slug, type(exc).__name__)
-        return f"Processing failed: {type(exc).__name__}"
-    finally:
-        await ctx.tasks.release_user_slot(user_id)
-        ctx.storage.cleanup_workspace(workspace, ctx.logger)
 
 
 def register_handlers(client: object, ctx: BotContext) -> None:
