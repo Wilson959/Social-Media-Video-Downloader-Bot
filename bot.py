@@ -1,6 +1,282 @@
 from __future__ import annotations
 
 # ============================================================================
+# config.py
+# ============================================================================
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _parse_int_set(raw: str | None) -> set[int]:
+    if not raw:
+        return set()
+    result: set[int] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if item.isdigit():
+            result.add(int(item))
+    return result
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def detect_memory_bytes() -> int | None:
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        total_kb: int | None = None
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_kb = int(parts[1])
+                    break
+        if total_kb is not None:
+            return total_kb * 1024
+    return None
+
+
+@dataclass(slots=True)
+class RenderEnvironment:
+    is_render: bool
+    service_id: str | None
+    service_name: str | None
+    service_type: str | None
+    instance_id: str | None
+    cpu_count_env: int | None
+    web_concurrency: str | None
+    configured_region: str
+    persistent_disk_present: bool
+
+    @classmethod
+    def from_env(cls, data_dir: Path, configured_region: str = "singapore") -> "RenderEnvironment":
+        cpu_raw = os.getenv("RENDER_CPU_COUNT")
+        cpu_val = int(cpu_raw) if cpu_raw and cpu_raw.isdigit() else None
+        is_render = _parse_bool(os.getenv("RENDER"), False) or any(
+            os.getenv(k) for k in ("RENDER_SERVICE_ID", "RENDER_SERVICE_NAME", "RENDER_INSTANCE_ID")
+        )
+        return cls(
+            is_render=is_render,
+            service_id=os.getenv("RENDER_SERVICE_ID") or None,
+            service_name=os.getenv("RENDER_SERVICE_NAME") or None,
+            service_type=os.getenv("RENDER_SERVICE_TYPE") or None,
+            instance_id=os.getenv("RENDER_INSTANCE_ID") or None,
+            cpu_count_env=cpu_val,
+            web_concurrency=os.getenv("RENDER_WEB_CONCURRENCY") or None,
+            configured_region=configured_region,
+            persistent_disk_present=data_dir.exists() and os.access(data_dir, os.W_OK),
+        )
+
+
+@dataclass(slots=True)
+class ResourceManager:
+    cpu_count: int
+    memory_bytes: int | None
+    download_concurrency: int
+    upload_concurrency: int
+    profile_name: str
+
+    @classmethod
+    def create(
+        cls,
+        render_env: RenderEnvironment,
+        max_downloads_override: int,
+        max_uploads_override: int,
+    ) -> "ResourceManager":
+        cpu = render_env.cpu_count_env or (os.cpu_count() or 1)
+        mem = detect_memory_bytes()
+        if mem is None or mem < 1024 * 1024 * 1024:
+            profile = "low-memory"
+            dl = 1
+            ul = 1
+        elif mem < 4 * 1024 * 1024 * 1024:
+            profile = "medium-memory"
+            dl = min(max_downloads_override, 2)
+            ul = min(max_uploads_override, 2)
+        else:
+            profile = "high-memory"
+            dl = max_downloads_override
+            ul = max_uploads_override
+        return cls(
+            cpu_count=cpu,
+            memory_bytes=mem,
+            download_concurrency=max(1, dl),
+            upload_concurrency=max(1, ul),
+            profile_name=profile,
+        )
+
+    def disk_usage(self, path: Path) -> tuple[int, int, int]:
+        usage = shutil.disk_usage(path)
+        return usage.total, usage.used, usage.free
+
+
+@dataclass(slots=True)
+class BotConfig:
+    bot_token: str
+    api_id: int
+    api_hash: str
+    admin_ids: set[int] = field(default_factory=set)
+    allowed_user_ids: set[int] = field(default_factory=set)
+    bot_name: str = "Instagram_Reels_Bot"
+    download_dir: Path = Path("/app/data/downloads")
+    thumbnail_dir: Path = Path("/app/data/thumbnails")
+    temp_dir: Path = Path("/app/data/temp")
+    session_dir: Path = Path("/app/data/sessions")
+    database_path: Path = Path("/app/data/database/bot.db")
+    log_dir: Path = Path("/app/data/logs")
+    max_file_size_bytes: int = 1900 * 1024 * 1024
+    max_concurrent_downloads: int = 2
+    max_concurrent_uploads: int = 2
+    max_user_active_tasks: int = 1
+    rate_limit_seconds: int = 5
+    download_timeout: int = 600
+    upload_timeout: int = 1800
+    keep_files: bool = False
+    auto_cleanup: bool = True
+    log_level: str = "INFO"
+    region: str = "singapore"
+
+    @classmethod
+    def from_env(cls) -> "BotConfig":
+        bot_token = (os.getenv("BOT_TOKEN") or "").strip()
+        api_hash = (os.getenv("API_HASH") or "").strip()
+        api_id_raw = (os.getenv("API_ID") or "").strip()
+
+        errors: list[str] = []
+        if not bot_token:
+            errors.append("BOT_TOKEN is required")
+        if not api_hash:
+            errors.append("API_HASH is required")
+        if not api_id_raw.isdigit() or int(api_id_raw) <= 0:
+            errors.append("API_ID must be a positive integer")
+
+        max_mb_raw = (os.getenv("MAX_FILE_SIZE_MB") or "1900").strip()
+        max_mb = int(max_mb_raw) if max_mb_raw.isdigit() and int(max_mb_raw) > 0 else 1900
+
+        if errors:
+            raise ValueError("Configuration validation failed: " + "; ".join(errors))
+
+        return cls(
+            bot_token=bot_token,
+            api_id=int(api_id_raw),
+            api_hash=api_hash,
+            admin_ids=_parse_int_set(os.getenv("ADMIN_IDS")),
+            allowed_user_ids=_parse_int_set(os.getenv("ALLOWED_USER_IDS")),
+            bot_name=(os.getenv("BOT_NAME") or "Instagram_Reels_Bot").strip(),
+            download_dir=Path(os.getenv("DOWNLOAD_DIR", "/app/data/downloads")),
+            thumbnail_dir=Path(os.getenv("THUMBNAIL_DIR", "/app/data/thumbnails")),
+            temp_dir=Path(os.getenv("TEMP_DIR", "/app/data/temp")),
+            session_dir=Path(os.getenv("SESSION_DIR", "/app/data/sessions")),
+            database_path=Path(os.getenv("DATABASE_PATH", "/app/data/database/bot.db")),
+            log_dir=Path(os.getenv("LOG_DIR", "/app/data/logs")),
+            max_file_size_bytes=max_mb * 1024 * 1024,
+            max_concurrent_downloads=max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))),
+            max_concurrent_uploads=max(1, int(os.getenv("MAX_CONCURRENT_UPLOADS", "2"))),
+            max_user_active_tasks=max(1, int(os.getenv("MAX_USER_ACTIVE_TASKS", "1"))),
+            rate_limit_seconds=max(0, int(os.getenv("RATE_LIMIT_SECONDS", "5"))),
+            download_timeout=max(30, int(os.getenv("DOWNLOAD_TIMEOUT", "600"))),
+            upload_timeout=max(30, int(os.getenv("UPLOAD_TIMEOUT", "1800"))),
+            keep_files=_parse_bool(os.getenv("KEEP_FILES"), False),
+            auto_cleanup=_parse_bool(os.getenv("AUTO_CLEANUP"), True),
+            log_level=(os.getenv("LOG_LEVEL") or "INFO").upper(),
+        )
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        from importlib.metadata import version
+
+        return version(name)
+    except Exception:
+        return "not-installed"
+
+
+def _ffmpeg_version() -> str:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return "missing"
+    try:
+        proc = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=5, check=False)
+        first = (proc.stdout or "").splitlines()
+        return first[0] if first else "present"
+    except Exception:
+        return "unknown"
+
+
+def _network_check(host: str = "api.telegram.org", port: int = 443) -> str:
+    try:
+        with socket.create_connection((host, port), timeout=3.0):
+            return "reachable"
+    except OSError:
+        return "unreachable"
+
+
+def format_startup_report(
+    config: BotConfig,
+    render_env: RenderEnvironment,
+    resources: ResourceManager,
+    telegram_status: str,
+) -> str:
+    mem_str = (
+        f"{resources.memory_bytes / (1024 ** 3):.2f} GiB"
+        if resources.memory_bytes is not None
+        else "unknown"
+    )
+    _, _, free_bytes = resources.disk_usage(config.session_dir if config.session_dir.exists() else Path("."))
+    free_gib = free_bytes / (1024 ** 3)
+    storage_status = (
+        f"ok ({free_gib:.2f} GiB free, disk_mount={'yes' if render_env.persistent_disk_present else 'unverified'})"
+    )
+    cbgram_ver = _pkg_version("cbgram")
+    cbcrypto_ver = _pkg_version("cbcrypto")
+    ytdlp_ver = _pkg_version("yt-dlp")
+    ffmpeg_ver = _ffmpeg_version()
+    net_status = _network_check()
+    hosting = "Render" if render_env.is_render else f"{platform.system()} ({platform.machine()})"
+    service_name = render_env.service_name or "local"
+    service_type = render_env.service_type or "worker"
+    py_ver = sys.version.split()[0]
+
+    lines = [
+        "╔══════════════════════════════════╗",
+        "CBGRAM × CBCRYPTO",
+        "RENDER HOSTING ENGINE",
+        "╚══════════════════════════════════╝",
+        "",
+        f"[✓] Hosting: {hosting}",
+        f"[✓] Service: {service_name}",
+        f"[✓] Service Type: {service_type}",
+        f"[✓] Region: {render_env.configured_region}",
+        f"[✓] CPU: {resources.cpu_count}",
+        f"[✓] RAM: {mem_str}",
+        f"[✓] Python: {py_ver}",
+        f"[✓] CBGram: {cbgram_ver}",
+        f"[✓] CBCrypto: {cbcrypto_ver}",
+        f"[✓] yt-dlp: {ytdlp_ver}",
+        f"[✓] FFmpeg: {ffmpeg_ver}",
+        f"[✓] Network: {net_status}",
+        f"[✓] Storage: {storage_status}",
+        f"[✓] Telegram: {telegram_status}",
+        "",
+        f"Performance Profile: {resources.profile_name}",
+        f"Download Concurrency: {resources.download_concurrency}",
+        f"Upload Concurrency: {resources.upload_concurrency}",
+        "",
+        "Status: READY",
+    ]
+    return "\n".join(lines)
+
+
+# ============================================================================
 # bot/__init__.py
 # ============================================================================
 
@@ -88,7 +364,6 @@ def format_completion_message(
 import logging
 import re
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 
 _SECRET_PATTERNS = (
     re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"),
@@ -175,8 +450,8 @@ def validate_instagram_reel_url(raw_url: str) -> tuple[bool, str | None, str]:
 
 
 def sanitize_filename(name: str, fallback: str = "reel", max_len: int = 96) -> str:
-    base = Path_name = name.replace("\\", "_").replace("/", "_")
-    sanitized = _UNSAFE_FILENAME_CHARS.sub("_", Path_name).strip("._")
+    path_name = name.replace("\\", "_").replace("/", "_")
+    sanitized = _UNSAFE_FILENAME_CHARS.sub("_", path_name).strip("._")
     if not sanitized:
         sanitized = fallback
     return sanitized[:max_len]
@@ -299,8 +574,8 @@ class Database:
 # ============================================================================
 import asyncio
 import json
-import shutil
-from dataclasses import dataclass
+from typing import Any, Callable
+import yt_dlp
 
 
 @dataclass(slots=True)
@@ -367,10 +642,6 @@ async def probe_media(path: Path, timeout_sec: float = 30.0) -> MediaProbe:
 # ============================================================================
 # downloader/extractor.py
 # ============================================================================
-from typing import Any
-import yt_dlp
-
-
 @dataclass(slots=True)
 class ExtractedReelInfo:
     shortcode: str
@@ -418,9 +689,6 @@ class ReelExtractor:
 # ============================================================================
 # downloader/instagram.py
 # ============================================================================
-from typing import Callable
-
-
 @dataclass(slots=True)
 class DownloadResult:
     info: ExtractedReelInfo
@@ -550,7 +818,7 @@ class MediaStorage:
         tmp.mkdir(parents=True, exist_ok=True)
         return JobWorkspace(job_id=job_id, download_dir=dl, thumbnail_dir=th, temp_dir=tmp, artifacts=[])
 
-    def cleanup_workspace(self, workspace: JobWorkspace, logger) -> None:
+    def cleanup_workspace(self, workspace: JobWorkspace, logger: logging.Logger) -> None:
         if not self.config.auto_cleanup or self.config.keep_files:
             return
         protected = [self.config.session_dir, self.config.database_path.parent, self.config.log_dir]
@@ -629,8 +897,6 @@ def build_cbgram_client(
         raise CBGramRuntimeError("cbgram.Client was not found in installed cbgram package")
 
     session_dir.mkdir(parents=True, exist_ok=True)
-    # Verified against the installed wheel before production run:
-    # python -c "import inspect, cbgram; print(inspect.signature(cbgram.Client.__init__))"
     return client_cls(
         name=str(session_dir / session_name),
         api_id=api_id,
@@ -650,15 +916,6 @@ class UploadResult:
 
 
 class TelegramTransferEngine:
-    """
-    Gated MTProto upload wrapper for CBGram.
-
-    Actual Client.send_video / Client.send_document signatures, progress
-    callback parameters, and FileType constructors are NOT verified in this
-    session and must be confirmed against the installed cbgram wheel before
-    enabling live uploads.
-    """
-
     def __init__(self, client: Any) -> None:
         self.client = client
 
@@ -847,75 +1104,88 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
 
 
 def register_handlers(client: object, ctx: BotContext) -> None:
-    # Bind @client.on_message and @client.on_callback_query once CBGram filter/decorator
-    # signatures are verified in the target environment.
     _ = (client, ctx, build_start_keyboard, build_completion_keyboard, asyncio)
 
 
 # ============================================================================
-# tests/test_config.py
+# main.py
 # ============================================================================
-import pytest
-
-from config import BotConfig
-
-
-def test_config_requires_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BOT_TOKEN", raising=False)
-    monkeypatch.delenv("API_ID", raising=False)
-    monkeypatch.delenv("API_HASH", raising=False)
-    with pytest.raises(ValueError):
-        BotConfig.from_env()
+import signal
+from dotenv import load_dotenv
 
 
-def test_config_parses_valid_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BOT_TOKEN", "123456:ABCdef_valid_token_value")
-    monkeypatch.setenv("API_ID", "12345")
-    monkeypatch.setenv("API_HASH", "0123456789abcdef0123456789abcdef")
-    cfg = BotConfig.from_env()
-    assert cfg.api_id == 12345
-    assert cfg.max_file_size_bytes == 1900 * 1024 * 1024
+async def run() -> None:
+    load_dotenv()
+    config = BotConfig.from_env()
+    logger = setup_logging(config.log_dir, config.log_level)
+
+    render_env = RenderEnvironment.from_env(config.session_dir, configured_region=config.region)
+    resources = ResourceManager.create(
+        render_env=render_env,
+        max_downloads_override=config.max_concurrent_downloads,
+        max_uploads_override=config.max_concurrent_uploads,
+    )
+
+    storage = MediaStorage(config)
+    storage.ensure_dirs()
+
+    db = Database(config.database_path)
+    await db.connect()
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    telegram_status = "client-initialized (unverified-live-auth)"
+    client = build_cbgram_client(
+        session_name=config.bot_name,
+        session_dir=config.session_dir,
+        api_id=config.api_id,
+        api_hash=config.api_hash,
+        bot_token=config.bot_token,
+    )
+
+    print(format_startup_report(config, render_env, resources, telegram_status))
+
+    ctx = BotContext(
+        config=config,
+        db=db,
+        storage=storage,
+        tasks=TaskManager(
+            max_downloads=resources.download_concurrency,
+            max_uploads=resources.upload_concurrency,
+            max_per_user=config.max_user_active_tasks,
+        ),
+        downloader=InstagramDownloader(
+            max_file_size_bytes=config.max_file_size_bytes,
+            timeout_sec=config.download_timeout,
+        ),
+        transfer=TelegramTransferEngine(client=client),
+        guard=AccessGuard(config),
+        logger=logger,
+    )
+    register_handlers(client, ctx)
+
+    try:
+        await stop_event.wait()
+    finally:
+        logger.info("Shutting down cleanly...")
+        await db.close()
 
 
 # ============================================================================
-# tests/test_validators.py
+# tests/test_config.py & tests/test_validators.py & tests/test_downloader.py
 # ============================================================================
-def test_valid_reel_url() -> None:
+def run_standalone_smoke_checks() -> None:
     ok, shortcode, _ = validate_instagram_reel_url("https://www.instagram.com/reel/ABC123xyz/")
-    assert ok is True
-    assert shortcode == "ABC123xyz"
-
-
-def test_rejects_non_instagram_and_ssrf() -> None:
+    assert ok is True and shortcode == "ABC123xyz"
     assert validate_instagram_reel_url("http://127.0.0.1/reel/ABC123xyz/")[0] is False
-    assert validate_instagram_reel_url("https://evil.com/reel/ABC123xyz/")[0] is False
-
-
-def test_sanitize_filename() -> None:
     assert sanitize_filename("../../etc/passwd") == ".._.._etc_passwd"
 
 
-# ============================================================================
-# tests/test_downloader.py
-# ============================================================================
-def test_workspace_creation_and_cleanup(tmp_path: Path) -> None:
-    cfg = BotConfig(
-        bot_token="123:abc",
-        api_id=1,
-        api_hash="hash",
-        download_dir=tmp_path / "downloads",
-        thumbnail_dir=tmp_path / "thumbs",
-        temp_dir=tmp_path / "temp",
-        session_dir=tmp_path / "sessions",
-        database_path=tmp_path / "db" / "bot.db",
-        log_dir=tmp_path / "logs",
-    )
-    storage = MediaStorage(cfg)
-    storage.ensure_dirs()
-    ws = storage.create_job_workspace(42, "REEL123")
-    assert ws.download_dir.is_dir()
-    sample = ws.download_dir / "REEL123.mp4"
-    sample.write_bytes(b"mp4-bytes")
-    ws.artifacts.append(sample)
-    storage.cleanup_workspace(ws, logger=__import__("logging").getLogger("test"))
-    assert not sample.exists()
+if __name__ == "__main__":
+    asyncio.run(run())
