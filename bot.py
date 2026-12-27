@@ -1,451 +1,496 @@
+#!/usr/bin/env python3
+"""
+Instagram Reels Telegram downloader.
+CBGram handles Telegram MTProto; yt-dlp extracts media; FFprobe inspects output.
+
+Run:
+    python bot.py
+
+Only download content you own or are authorized to access. This bot does not
+bypass private-account restrictions, DRM, or other access controls.
+"""
 from __future__ import annotations
 
 import asyncio
-import http.server
-import importlib
-import inspect
-import ipaddress
 import json
 import logging
 import os
-import platform
 import re
 import shutil
 import signal
-import socket
-import subprocess
 import sys
-import threading
+import tempfile
 import time
 import uuid
-from collections import defaultdict
-from dataclasses import dataclass, field
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
-import aiosqlite
-import yt_dlp
 from dotenv import load_dotenv
+from cbgram import Client, filters
+from cbgram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from yt_dlp import YoutubeDL
 
-_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
-_API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-_SECRET_PATTERNS = (
-    re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"(?i)(bot_token|api_hash|cookie|authorization)\s*=\s*[^\s]+"),
+load_dotenv()
+
+# ----------------------------- Configuration -----------------------------
+
+def env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if value < minimum:
+        raise RuntimeError(f"{name} must be >= {minimum}")
+    return value
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, str(default)).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_ID_RAW = os.getenv("API_ID", "").strip()
+API_HASH = os.getenv("API_HASH", "").strip()
+if not BOT_TOKEN or not API_ID_RAW or not API_HASH:
+    raise RuntimeError("Set BOT_TOKEN, API_ID and API_HASH in the environment.")
+try:
+    API_ID = int(API_ID_RAW)
+except ValueError as exc:
+    raise RuntimeError("API_ID must be an integer.") from exc
+
+BOT_NAME = os.getenv("BOT_NAME", "Instagram_Reels_Bot")
+ADMIN_IDS = {
+    int(item.strip())
+    for item in os.getenv("ADMIN_IDS", "").split(",")
+    if item.strip().isdigit()
+}
+DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/app/data/downloads"))
+SESSION_DIR = Path(os.getenv("SESSION_DIR", "/app/data/sessions"))
+LOG_DIR = Path(os.getenv("LOG_DIR", "/app/data/logs"))
+MAX_FILE_SIZE_MB = env_int("MAX_FILE_SIZE_MB", 1900)
+MAX_CONCURRENT_DOWNLOADS = env_int("MAX_CONCURRENT_DOWNLOADS", 1)
+MAX_CONCURRENT_UPLOADS = env_int("MAX_CONCURRENT_UPLOADS", 1)
+DOWNLOAD_TIMEOUT = env_int("DOWNLOAD_TIMEOUT", 600)
+UPLOAD_TIMEOUT = env_int("UPLOAD_TIMEOUT", 1800)
+KEEP_FILES = env_bool("KEEP_FILES", False)
+AUTO_CLEANUP = env_bool("AUTO_CLEANUP", True)
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+COOKIES_FILE = os.getenv("INSTAGRAM_COOKIES_FILE", "").strip()
+CONFIGURED_REGION = os.getenv("DEPLOY_REGION", "singapore").strip()
+
+for directory in (DOWNLOAD_DIR, SESSION_DIR, LOG_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(LOG_DIR / "bot.log", encoding="utf-8"),
+    ],
 )
-_BLOCKED_HOSTS = {"localhost", "metadata.google.internal"}
-_PRIVATE_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-)
-_UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+log = logging.getLogger("cbgram-instagram-bot")
 
+# ----------------------------- Resource detection -------------------------
 
-def _normalize_credentials_from_env() -> tuple[str, str, str]:
-    bot_token = re.sub(r"\s+", "", os.getenv("BOT_TOKEN") or "")
-    api_id_raw = re.sub(r"\s+", "", os.getenv("API_ID") or "")
-    api_hash = re.sub(r"\s+", "", os.getenv("API_HASH") or "")
-    return bot_token, api_id_raw, api_hash
-
-
-def _parse_int_set(raw: str | None) -> set[int]:
-    if not raw:
-        return set()
-    return {int(p.strip()) for p in raw.split(",") if p.strip().isdigit()}
-
-
-def _parse_bool(raw: str | None, default: bool) -> bool:
-    if raw is None:
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def detect_memory_bytes() -> int | None:
-    meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return None
-    for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if line.startswith("MemTotal:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                return int(parts[1]) * 1024
+def memory_limit_mb() -> int | None:
+    """Best-effort cgroup /proc memory limit; None means unknown."""
+    candidates = (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    )
+    for path in candidates:
+        try:
+            raw = path.read_text().strip()
+            if raw == "max":
+                continue
+            value = int(raw)
+            if value > 0 and value < (1 << 60):
+                return value // (1024 * 1024)
+        except (OSError, ValueError):
+            pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
     return None
 
 
-@dataclass(slots=True)
-class RenderEnvironment:
-    is_render: bool
-    service_name: str | None
-    service_type: str | None
-    cpu_count_env: int | None
-    configured_region: str
-    persistent_disk_present: bool
+def render_report() -> str:
+    is_render = os.getenv("RENDER", "").lower() == "true" or bool(
+        os.getenv("RENDER_SERVICE_ID")
+    )
+    cpu = os.getenv("RENDER_CPU_COUNT") or str(os.cpu_count() or 1)
+    ram = memory_limit_mb()
+    disk = shutil.disk_usage(DOWNLOAD_DIR)
+    try:
+        import cbgram
+        cbgram_version = getattr(cbgram, "__version__", "installed")
+    except Exception:
+        cbgram_version = "unknown"
+    try:
+        import cbcrypto
+        crypto_status = "available"
+        crypto_version = getattr(cbcrypto, "__version__", "installed")
+    except Exception as exc:
+        crypto_status = f"unavailable ({type(exc).__name__})"
+        crypto_version = "unknown"
+    try:
+        import yt_dlp
+        ytdlp_version = yt_dlp.version.__version__
+    except Exception:
+        ytdlp_version = "unknown"
+    try:
+        ffmpeg_version = shutil.which("ffmpeg") or "not found"
+    except Exception:
+        ffmpeg_version = "unknown"
 
-    @classmethod
-    def from_env(cls, data_dir: Path, configured_region: str = "singapore") -> "RenderEnvironment":
-        cpu_raw = os.getenv("RENDER_CPU_COUNT")
-        is_render = _parse_bool(os.getenv("RENDER"), False) or any(
-            os.getenv(k) for k in ("RENDER_SERVICE_ID", "RENDER_SERVICE_NAME", "RENDER_INSTANCE_ID")
-        )
-        return cls(
-            is_render=is_render,
-            service_name=os.getenv("RENDER_SERVICE_NAME") or None,
-            service_type=os.getenv("RENDER_SERVICE_TYPE") or None,
-            cpu_count_env=int(cpu_raw) if cpu_raw and cpu_raw.isdigit() else None,
-            configured_region=configured_region,
-            persistent_disk_present=data_dir.exists() and os.access(data_dir, os.W_OK),
-        )
-
-
-@dataclass(slots=True)
-class ResourceManager:
-    cpu_count: int
-    memory_bytes: int | None
-    download_concurrency: int
-    upload_concurrency: int
-    profile_name: str
-
-    @classmethod
-    def create(cls, render_env: RenderEnvironment, max_dl: int, max_ul: int) -> "ResourceManager":
-        cpu = render_env.cpu_count_env or (os.cpu_count() or 1)
-        mem = detect_memory_bytes()
-        if mem is None or mem < 1024 * 1024 * 1024:
-            return cls(cpu, mem, 1, 1, "low-memory")
-        if mem < 4 * 1024 * 1024 * 1024:
-            return cls(cpu, mem, min(max_dl, 2), min(max_ul, 2), "medium-memory")
-        return cls(cpu, mem, max(1, max_dl), max(1, max_ul), "high-memory")
-
-
-@dataclass(slots=True)
-class BotConfig:
-    bot_token: str
-    api_id: int
-    api_hash: str
-    admin_ids: set[int] = field(default_factory=set)
-    allowed_user_ids: set[int] = field(default_factory=set)
-    bot_name: str = "AlienXBot"
-    download_dir: Path = Path("/app/data/downloads")
-    thumbnail_dir: Path = Path("/app/data/thumbnails")
-    temp_dir: Path = Path("/app/data/temp")
-    session_dir: Path = Path("/app/data/sessions")
-    database_path: Path = Path("/app/data/database/bot.db")
-    log_dir: Path = Path("/app/data/logs")
-    max_file_size_bytes: int = 1900 * 1024 * 1024
-    max_concurrent_downloads: int = 2
-    max_concurrent_uploads: int = 2
-    max_user_active_tasks: int = 1
-    rate_limit_seconds: int = 5
-    download_timeout: int = 600
-    keep_files: bool = False
-    auto_cleanup: bool = True
-    log_level: str = "INFO"
-    region: str = "singapore"
-
-    @classmethod
-    def from_env(cls) -> "BotConfig":
-        bot_token, api_id_raw, api_hash = _normalize_credentials_from_env()
-        errors: list[str] = []
-        if not _TOKEN_RE.match(bot_token):
-            errors.append("BOT_TOKEN format is invalid")
-        if not api_id_raw.isdigit() or int(api_id_raw) <= 0:
-            errors.append("API_ID must be a positive integer")
-        if not _API_HASH_RE.match(api_hash):
-            errors.append("API_HASH must be a 32-hex string")
-        if errors:
-            raise ValueError("Configuration validation failed: " + "; ".join(errors))
-
-        max_mb_raw = re.sub(r"\s+", "", os.getenv("MAX_FILE_SIZE_MB") or "1900")
-        max_mb = int(max_mb_raw) if max_mb_raw.isdigit() and int(max_mb_raw) > 0 else 1900
-        return cls(
-            bot_token=bot_token,
-            api_id=int(api_id_raw),
-            api_hash=api_hash,
-            admin_ids=_parse_int_set(os.getenv("ADMIN_IDS")),
-            allowed_user_ids=_parse_int_set(os.getenv("ALLOWED_USER_IDS")),
-            bot_name=(os.getenv("BOT_NAME") or "AlienXBot").strip(),
-            download_dir=Path(os.getenv("DOWNLOAD_DIR", "/app/data/downloads")),
-            thumbnail_dir=Path(os.getenv("THUMBNAIL_DIR", "/app/data/thumbnails")),
-            temp_dir=Path(os.getenv("TEMP_DIR", "/app/data/temp")),
-            session_dir=Path(os.getenv("SESSION_DIR", "/app/data/sessions")),
-            database_path=Path(os.getenv("DATABASE_PATH", "/app/data/database/bot.db")),
-            log_dir=Path(os.getenv("LOG_DIR", "/app/data/logs")),
-            max_file_size_bytes=max_mb * 1024 * 1024,
-            max_concurrent_downloads=max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))),
-            max_concurrent_uploads=max(1, int(os.getenv("MAX_CONCURRENT_UPLOADS", "2"))),
-            max_user_active_tasks=max(1, int(os.getenv("MAX_USER_ACTIVE_TASKS", "1"))),
-            rate_limit_seconds=max(0, int(os.getenv("RATE_LIMIT_SECONDS", "5"))),
-            download_timeout=max(30, int(os.getenv("DOWNLOAD_TIMEOUT", "600"))),
-            keep_files=_parse_bool(os.getenv("KEEP_FILES"), False),
-            auto_cleanup=_parse_bool(os.getenv("AUTO_CLEANUP"), True),
-            log_level=(os.getenv("LOG_LEVEL") or "INFO").upper(),
-        )
-
-
-class RedactingFormatter(logging.Formatter):
-    def format(self, record: logging.LogRecord) -> str:
-        rendered = super().format(record)
-        for pattern in _SECRET_PATTERNS:
-            rendered = pattern.sub("[REDACTED]", rendered)
-        return rendered
-
-
-def setup_logging(log_dir: Path, level_name: str = "INFO") -> logging.Logger:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    logger = logging.getLogger("alienx_bot")
-    logger.setLevel(getattr(logging, level_name.upper(), logging.INFO))
-    logger.handlers.clear()
-    logger.propagate = False
-    formatter = RedactingFormatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-    logger.addHandler(console)
-    file_handler = RotatingFileHandler(log_dir / "bot.log", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-    return logger
-
-
-def format_welcome_message(username: str | None, first_name: str | None = None) -> str:
-    clean = (username or "").lstrip("@").strip()
-    target = f"@{clean}" if clean else (first_name or "there").strip() or "there"
     return (
-        "⚡ UNIVERSAL MEDIA DOWNLOADER\n\n"
-        f"Welcome, {target}!\n"
-        "Send any supported video or audio URL (yt-dlp: Instagram, X, Facebook, TikTok, Reddit, YouTube, and more)."
+        "\n========== CBGRAM × CBCRYPTO ==========\n"
+        f"Hosting: {'Render' if is_render else 'Other/container'}\n"
+        f"Service: {os.getenv('RENDER_SERVICE_NAME', 'local-or-unknown')}\n"
+        f"Service type: {os.getenv('RENDER_SERVICE_TYPE', 'unknown')}\n"
+        f"Region configured: {CONFIGURED_REGION} (not runtime-verified)\n"
+        f"CPU count: {cpu}\n"
+        f"Memory limit/total: {str(ram) + ' MB' if ram else 'unknown'}\n"
+        f"Python: {sys.version.split()[0]}\n"
+        f"CBGram: {cbgram_version}\n"
+        f"CBCrypto: {crypto_status} ({crypto_version})\n"
+        f"yt-dlp: {ytdlp_version}\n"
+        f"FFmpeg: {ffmpeg_version}\n"
+        f"Free storage: {disk.free // (1024 * 1024)} MB\n"
+        f"Download concurrency: {MAX_CONCURRENT_DOWNLOADS}\n"
+        f"Upload concurrency: {MAX_CONCURRENT_UPLOADS}\n"
+        "======================================"
+    )
+
+# ----------------------------- Downloader ---------------------------------
+
+INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com", "m.instagram.com"}
+INSTAGRAM_PATH = re.compile(r"^/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?$")
+
+
+def validate_instagram_url(value: str) -> str:
+    value = value.strip()
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("Send a complete https://www.instagram.com/reel/... URL.")
+    if (parsed.hostname or "").lower() not in INSTAGRAM_HOSTS:
+        raise ValueError("Only Instagram URLs are accepted.")
+    if not INSTAGRAM_PATH.match(parsed.path):
+        raise ValueError("URL must point to an Instagram Reel, post or video.")
+    return value
+
+
+def _yt_dlp_download(url: str, folder: Path, progress_state: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    folder.mkdir(parents=True, exist_ok=True)
+    opts: dict[str, Any] = {
+        "format": "bestvideo*+bestaudio/best",
+        "outtmpl": str(folder / "%(id)s.%(ext)s"),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
+        "concurrent_fragment_downloads": 4,
+        "overwrites": True,
+        "restrictfilenames": True,
+        "progress_hooks": [
+            lambda data: progress_state.update({
+                "status": data.get("status", "downloading"),
+                "downloaded": data.get("downloaded_bytes", 0),
+                "total": data.get("total_bytes") or data.get("total_bytes_estimate") or 0,
+                "speed": data.get("速度") or data.get("速度_str") or data.get("speed") or 0,
+                "eta": data.get("eta"),
+            })
+        ],
+    }
+    if COOKIES_FILE:
+        cookie_path = Path(COOKIES_FILE)
+        if cookie_path.is_file():
+            opts["cookiefile"] = str(cookie_path)
+
+    with YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+
+    candidates = [
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() not in {".part", ".ytdl", ".json"}
+    ]
+    if not candidates:
+        raise RuntimeError("yt-dlp finished but no media file was produced.")
+    media = max(candidates, key=lambda p: p.stat().st_size)
+    return media, info
+
+
+async def download_instagram(url: str, folder: Path, state: dict[str, Any]):
+    return await asyncio.wait_for(
+        asyncio.to_thread(_yt_dlp_download, url, folder, state),
+        timeout=DOWNLOAD_TIMEOUT,
     )
 
 
-def validate_media_url(raw_url: str) -> tuple[bool, str | None, str]:
-    if not raw_url or len(raw_url) > 2048:
-        return False, None, "URL is empty or too long."
-    cleaned = raw_url.strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"}:
-        return False, None, "Only HTTP/HTTPS URLs are allowed."
-    host = (parsed.hostname or "").lower().strip(".")
-    if not host or host in _BLOCKED_HOSTS or parsed.username or parsed.password:
-        return False, None, "URL host or credentials are not allowed."
-    try:
-        addr = ipaddress.ip_address(host)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or any(addr in net for net in _PRIVATE_NETWORKS):
-            return False, None, "Private or loopback IP URLs are blocked."
-    except ValueError:
-        pass
-    return True, (host.replace(".", "_")[:32] or "media"), "ok"
-
-
-def sanitize_filename(name: str, fallback: str = "media", max_len: int = 96) -> str:
-    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", name.replace("\\", "_").replace("/", "_")).strip("._")
-    return (cleaned or fallback)[:max_len]
-
-
-class Database:
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self._conn: aiosqlite.Connection | None = None
-
-    async def connect(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(str(self.db_path))
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS download_jobs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                shortcode TEXT NOT NULL,
-                status TEXT NOT NULL,
-                error_message TEXT,
-                file_size INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        await self._conn.commit()
-
-    async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
-
-
-@dataclass(slots=True)
-class MediaProbe:
-    container: str
-    duration_sec: float
-    width: int
-    height: int
-    size_bytes: int
-
-
-async def probe_media(path: Path, timeout_sec: float = 30.0) -> MediaProbe:
+async def probe_media(path: Path) -> dict[str, Any]:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        raise RuntimeError("ffprobe executable not found in PATH")
+        return {}
     proc = await asyncio.create_subprocess_exec(
-        ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        ffprobe, "-v", "error", "-show_entries",
+        "format=duration,size,format_name:stream=codec_type,codec_name,width,height,r_frame_rate",
+        "-of", "json", str(path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    stdout, _ = await proc.communicate()
     if proc.returncode != 0:
-        raise RuntimeError(f"ffprobe failed: {stderr.decode(errors='replace')[:300]}")
-    payload = json.loads(stdout.decode("utf-8"))
-    video = next((s for s in payload.get("streams", []) if s.get("codec_type") == "video"), {})
-    fmt = payload.get("format", {})
-    return MediaProbe(
-        container=str(fmt.get("format_name", "unknown")),
-        duration_sec=float(fmt.get("duration") or 0.0),
-        width=int(video.get("width") or 0),
-        height=int(video.get("height") or 0),
-        size_bytes=path.stat().st_size,
+        return {}
+    try:
+        return json.loads(stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def format_bytes(value: int | float | None) -> str:
+    if not value:
+        return "—"
+    size = float(value)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def media_summary(path: Path, probe: dict[str, Any]) -> str:
+    fmt = probe.get("format", {})
+    streams = probe.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    width, height = video.get("width"), video.get("height")
+    resolution = f"{width}×{height}" if width and height else "Unknown"
+    duration = fmt.get("duration")
+    duration_text = f"{int(float(duration)) // 60}:{int(float(duration)) % 60:02d}" if duration else "Unknown"
+    return (
+        f"File: {path.name}\n"
+        f"Resolution: {resolution}\n"
+        f"Duration: {duration_text}\n"
+        f"Size: {format_bytes(path.stat().st_size)}\n"
+        f"Container: {fmt.get('format_name', path.suffix.lstrip('.'))}"
+    )
+
+# ----------------------------- Telegram bot -------------------------------
+
+download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+upload_semaphore = asyncio.Semaphore(MAX_CONCURRENT_UPLOADS)
+active_users: set[int] = set()
+last_request: dict[int, float] = {}
+RATE_LIMIT_SECONDS = 8
+PROGRESS_EDIT_INTERVAL = 3.0
+
+app = Client(
+    BOT_NAME,
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    workdir=str(SESSION_DIR),
+)
+
+HOME_KEYBOARD = InlineKeyboardMarkup([
+    [InlineKeyboardButton("📥 Download Reel", callback_data="download_help")],
+    [InlineKeyboardButton("❓ Help", callback_data="help")],
+])
+
+
+@app.on_message(filters.private & filters.command("start"))
+async def start_handler(client, message):
+    await message.reply_text(
+        "⚡ **CBGRAM × CBCRYPTO — INSTAGRAM DOWNLOADER**\n\n"
+        "Send me a public or otherwise accessible Instagram Reel URL. "
+        "I'll retrieve the best available source media and send it back "
+        "without unnecessary re-encoding.\n\n"
+        "Only download content you own or are authorized to use.",
+        reply_markup=HOME_KEYBOARD,
     )
 
 
-class MediaDownloader:
-    def __init__(self, max_file_size_bytes: int, timeout_sec: int) -> None:
-        self.max_file_size_bytes = max_file_size_bytes
-        self.timeout_sec = timeout_sec
-
-    async def download_media(self, url: str, slug: str, output_dir: Path) -> tuple[Path, MediaProbe]:
-        safe_stem = sanitize_filename(f"{slug}_{uuid.uuid4().hex[:8]}", fallback=slug)
-        out_template = str(output_dir / f"{safe_stem}.%(ext)s")
-
-        def _download() -> Path:
-            opts: dict[str, Any] = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "format": "bv*+ba/b",
-                "merge_output_format": "mp4",
-                "outtmpl": out_template,
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            files = sorted(output_dir.glob(f"{safe_stem}.*"), key=lambda p: p.stat().st_size, reverse=True)
-            if not files:
-                raise RuntimeError("Downloaded media file not found")
-            return files[0]
-
-        media_path = await asyncio.wait_for(asyncio.to_thread(_download), timeout=float(self.timeout_sec))
-        if media_path.stat().st_size > self.max_file_size_bytes:
-            raise ValueError("Downloaded file exceeds MAX_FILE_SIZE_MB")
-        return media_path, await probe_media(media_path)
-
-
-class TelegramTransferEngine:
-    def __init__(self, client: Any) -> None:
-        self.client = client
-
-    async def upload_media(self, chat_id: int, media_path: Path, caption: str) -> None:
-        _ = (chat_id, media_path, caption)
-        raise NotImplementedError(
-            "CBGram MTProto upload is gated until the installed cbgram wheel's send_video/send_document API is verified."
-        )
-
-
-def build_cbgram_client(config: BotConfig) -> Any:
-    cbgram_mod = importlib.import_module("cbgram")
-    importlib.import_module("cbcrypto")
-    client_cls = getattr(cbgram_mod, "Client", None)
-    if client_cls is None:
-        raise RuntimeError("cbgram.Client not found")
-    config.session_dir.mkdir(parents=True, exist_ok=True)
-    return client_cls(
-        name=str(config.session_dir / config.bot_name),
-        api_id=config.api_id,
-        api_hash=config.api_hash,
-        bot_token=config.bot_token,
+@app.on_message(filters.private & filters.command("help"))
+async def help_handler(client, message):
+    await message.reply_text(
+        "**How to use**\n"
+        "1. Copy an Instagram Reel URL.\n"
+        "2. Send the URL here.\n"
+        "3. Wait for download and Telegram upload to finish.\n\n"
+        "Supported links: instagram.com/reel/, /p/ and /tv/.\n"
+        "Private content requiring unauthorized access and DRM bypass are not supported."
     )
 
 
-def _start_optional_health_server(logger: logging.Logger) -> http.server.ThreadingHTTPServer | None:
-    bind_flag = _parse_bool(os.getenv("RENDER_PORT_BIND"), False)
-    port_raw = (os.getenv("PORT") or "").strip()
-    if not (bind_flag or port_raw):
-        return None
-    port = int(port_raw) if port_raw.isdigit() and int(port_raw) > 0 else 10000
-
-    class _HealthHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = b"ok\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
-    threading.Thread(target=server.serve_forever, name="render-health-http", daemon=True).start()
-    logger.info("Bound optional health server on 0.0.0.0:%d", port)
-    return server
+@app.on_callback_query()
+async def callback_handler(client, query):
+    if query.data == "download_help":
+        await query.answer("Send an Instagram Reel URL in this chat.")
+    elif query.data == "help":
+        await query.answer("Send an Instagram Reel URL. Use /help for instructions.")
+    else:
+        await query.answer()
 
 
-async def run() -> None:
-    load_dotenv()
-    config = BotConfig.from_env()
-    logger = setup_logging(config.log_dir, config.log_level)
-    render_env = RenderEnvironment.from_env(config.session_dir)
-    resources = ResourceManager.create(render_env, config.max_concurrent_downloads, config.max_concurrent_uploads)
+async def edit_progress(message, text: str):
+    try:
+        await message.edit_text(text, disable_web_page_preview=True)
+    except Exception as exc:
+        # Telegram may reject identical or too-frequent edits.
+        log.debug("Progress edit skipped: %s", exc)
 
-    for d in (config.download_dir, config.thumbnail_dir, config.temp_dir, config.session_dir, config.database_path.parent):
-        d.mkdir(parents=True, exist_ok=True)
 
-    db = Database(config.database_path)
-    await db.connect()
+@app.on_message(filters.private & filters.text & ~filters.command(["start", "help"]))
+async def url_handler(client, message):
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    now = time.monotonic()
 
-    client = build_cbgram_client(config)
-    public_methods = [m for m in dir(client) if not m.startswith("_") and callable(getattr(client, m, None))]
-    logger.warning(
-        "Update handlers are NOT bound yet because cbgram message/callback API is unverified on this wheel; "
-        "AlienXBot will not reply to /start or Instagram links. Client methods: %s",
-        ", ".join(public_methods[:40]),
-    )
+    if user_id in ADMIN_IDS or not ADMIN_IDS:
+        pass
+    # ADMIN_IDS is informational/admin-only; the downloader remains available
+    # to all users unless ALLOWED_USER_IDS is configured.
+    allowed_raw = os.getenv("ALLOWED_USER_IDS", "").strip()
+    if allowed_raw:
+        allowed = {int(x.strip()) for x in allowed_raw.split(",") if x.strip().isdigit()}
+        if user_id not in allowed:
+            await message.reply_text("⛔ You are not authorized to use this bot.")
+            return
 
-    for method_name in ("start", "connect"):
-        fn = getattr(client, method_name, None)
-        if callable(fn):
-            sig = inspect.signature(fn)
-            res = fn() if len(sig.parameters) == 0 else fn()
-            if hasattr(res, "__await__"):
-                await res
-            logger.info("Started cbgram client via %s()", method_name)
-            break
-
-    health_server = _start_optional_health_server(logger)
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
+    if now - last_request.get(user_id, 0) < RATE_LIMIT_SECONDS:
+        await message.reply_text("Please wait a few seconds before sending another link.")
+        return
+    last_request[user_id] = now
 
     try:
-        await stop_event.wait()
+        url = validate_instagram_url(message.text)
+    except ValueError as exc:
+        await message.reply_text(f"⚠️ {exc}")
+        return
+
+    if user_id in active_users:
+        await message.reply_text("You already have a download running. Please wait for it to finish.")
+        return
+
+    active_users.add(user_id)
+    job_dir = Path(tempfile.mkdtemp(prefix=f"ig_{user_id}_", dir=DOWNLOAD_DIR))
+    status = await message.reply_text("🔎 Checking Instagram link…")
+    download_state: dict[str, Any] = {"status": "starting", "downloaded": 0, "total": 0, "speed": 0, "eta": None}
+
+    try:
+        async with download_semaphore:
+            await edit_progress(status, "📥 **Downloading Instagram media…**\nPreparing the best available source.")
+            download_task = asyncio.create_task(download_instagram(url, job_dir, download_state))
+            while not download_task.done():
+                await asyncio.sleep(PROGRESS_EDIT_INTERVAL)
+                state = download_state
+                total = int(state.get("total") or 0)
+                downloaded = int(state.get("downloaded") or 0)
+                pct = min(100, downloaded * 100 / total) if total else 0
+                speed = state.get("speed") or 0
+                eta = state.get("eta")
+                eta_text = f"{int(eta)}s" if isinstance(eta, (int, float)) else "—"
+                await edit_progress(
+                    status,
+                    "📥 **Downloading Instagram media**\n"
+                    f"Progress: {pct:.1f}%\n"
+                    f"Downloaded: {format_bytes(downloaded)} / {format_bytes(total)}\n"
+                    f"Speed: {format_bytes(speed)}/s\n"
+                    f"ETA: {eta_text}",
+                )
+            media_path, info = await download_task
+
+        file_size = media_path.stat().st_size
+        if file_size > MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise RuntimeError(
+                f"File is {format_bytes(file_size)}; configured limit is {MAX_FILE_SIZE_MB} MB."
+            )
+
+        await edit_progress(status, "🔍 Inspecting downloaded media…")
+        probe = await probe_media(media_path)
+        title = str(info.get("title") or info.get("id") or "Instagram Reel")[:180]
+        summary = media_summary(media_path, probe)
+        caption = f"✅ **{title}**\n\n{summary}\n\n⚡ Delivered using CBGram"
+
+        async with upload_semaphore:
+            upload_started = time.monotonic()
+            last_edit = 0.0
+
+            async def upload_progress(current: int, total: int, *args):
+                nonlocal last_edit
+                now_upload = time.monotonic()
+                if now_upload - last_edit < PROGRESS_EDIT_INTERVAL and current < total:
+                    return
+                last_edit = now_upload
+                percent = current * 100 / total if total else 0
+                elapsed = max(now_upload - upload_started, 0.1)
+                speed = current / elapsed
+                await edit_progress(
+                    status,
+                    "⚡ **Uploading through CBGram**\n"
+                    f"Progress: {percent:.1f}%\n"
+                    f"Uploaded: {format_bytes(current)} / {format_bytes(total)}\n"
+                    f"Average speed: {format_bytes(speed)}/s",
+                )
+
+            await edit_progress(status, "⚡ **Uploading through CBGram…**")
+            try:
+                await asyncio.wait_for(
+                    client.send_video(
+                        chat_id=message.chat.id,
+                        video=str(media_path),
+                        caption=caption,
+                        supports_streaming=True,
+                        progress=upload_progress,
+                    ),
+                    timeout=UPLOAD_TIMEOUT,
+                )
+            except Exception as video_exc:
+                log.warning("send_video failed; trying document fallback: %s", video_exc)
+                await asyncio.wait_for(
+                    client.send_document(
+                        chat_id=message.chat.id,
+                        document=str(media_path),
+                        caption=caption,
+                        progress=upload_progress,
+                    ),
+                    timeout=UPLOAD_TIMEOUT,
+                )
+
+        await edit_progress(status, "✅ **Delivered successfully!**\n\n" + summary)
+
+    except asyncio.TimeoutError:
+        log.exception("Job timed out for user %s", user_id)
+        await edit_progress(status, "⏱️ The operation timed out. Please try again later.")
+    except Exception as exc:
+        log.exception("Download/upload failed for user %s", user_id)
+        safe_error = str(exc).replace(BOT_TOKEN, "[REDACTED]")[:700]
+        await edit_progress(status, f"❌ **Unable to process this link.**\n`{safe_error}`")
     finally:
-        if health_server is not None:
-            health_server.shutdown()
-            health_server.server_close()
-        for method_name in ("stop", "disconnect"):
-            fn = getattr(client, method_name, None)
-            if callable(fn):
-                res = fn()
-                if hasattr(res, "__await__"):
-                    await res
-                break
-        await db.close()
+        active_users.discard(user_id)
+        if AUTO_CLEANUP and not KEEP_FILES:
+            try:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            except Exception:
+                log.exception("Temporary directory cleanup failed")
+        elif KEEP_FILES:
+            log.info("KEEP_FILES enabled; retained media in %s", job_dir)
+
+
+def main():
+    print(render_report(), flush=True)
+    log.info("Starting %s", BOT_NAME)
+    # CBGram's run() manages the event loop and graceful client lifecycle.
+    app.run()
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    main()
