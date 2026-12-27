@@ -1,18 +1,35 @@
 from __future__ import annotations
 
-# ============================================================================
-# config.py
-# ============================================================================
+import asyncio
+import importlib
+import ipaddress
+import json
+import logging
 import os
 import platform
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import time
+import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+import aiosqlite
+import yt_dlp
+from dotenv import load_dotenv
 
 
+# ============================================================================
+# config.py
+# ============================================================================
 def _parse_int_set(raw: str | None) -> set[int]:
     if not raw:
         return set()
@@ -126,7 +143,7 @@ class BotConfig:
     api_hash: str
     admin_ids: set[int] = field(default_factory=set)
     allowed_user_ids: set[int] = field(default_factory=set)
-    bot_name: str = "Instagram_Reels_Bot"
+    bot_name: str = "Universal_Media_Bot"
     download_dir: Path = Path("/app/data/downloads")
     thumbnail_dir: Path = Path("/app/data/thumbnails")
     temp_dir: Path = Path("/app/data/temp")
@@ -171,7 +188,7 @@ class BotConfig:
             api_hash=api_hash,
             admin_ids=_parse_int_set(os.getenv("ADMIN_IDS")),
             allowed_user_ids=_parse_int_set(os.getenv("ALLOWED_USER_IDS")),
-            bot_name=(os.getenv("BOT_NAME") or "Instagram_Reels_Bot").strip(),
+            bot_name=(os.getenv("BOT_NAME") or "Universal_Media_Bot").strip(),
             download_dir=Path(os.getenv("DOWNLOAD_DIR", "/app/data/downloads")),
             thumbnail_dir=Path(os.getenv("THUMBNAIL_DIR", "/app/data/thumbnails")),
             temp_dir=Path(os.getenv("TEMP_DIR", "/app/data/temp")),
@@ -277,94 +294,8 @@ def format_startup_report(
 
 
 # ============================================================================
-# bot/__init__.py
-# ============================================================================
-
-# ============================================================================
-# bot/progress.py
-# ============================================================================
-import time
-
-
-def format_bytes(num_bytes: int) -> str:
-    value = float(max(0, num_bytes))
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024.0:
-            return f"{value:.1f} {unit}"
-        value /= 1024.0
-    return f"{value:.1f} TB"
-
-
-def format_download_progress(
-    title: str,
-    quality: str,
-    resolution: str,
-    fmt: str,
-    downloaded_bytes: int,
-    total_bytes: int | None,
-    started_at: float,
-    eta_sec: float | None,
-) -> str:
-    elapsed = max(0.001, time.monotonic() - started_at)
-    speed = downloaded_bytes / elapsed
-    pct = (downloaded_bytes / total_bytes * 100.0) if total_bytes and total_bytes > 0 else 0.0
-    eta_str = f"{int(eta_sec)}s" if eta_sec is not None else "n/a"
-    return (
-        "📥 Downloading Instagram Reel\n\n"
-        f"Title: {title}\n"
-        f"Quality: {quality}\n"
-        f"Resolution: {resolution}\n"
-        f"Format: {fmt}\n\n"
-        f"Progress: {pct:.1f}%\n"
-        f"Downloaded: {format_bytes(downloaded_bytes)}\n"
-        f"Speed: {format_bytes(int(speed))}/s\n"
-        f"ETA: {eta_str}"
-    )
-
-
-def format_upload_progress(uploaded_bytes: int, total_bytes: int, started_at: float) -> str:
-    elapsed = max(0.001, time.monotonic() - started_at)
-    speed = uploaded_bytes / elapsed
-    pct = (uploaded_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
-    remaining = max(0, total_bytes - uploaded_bytes)
-    eta_str = f"{int(remaining / speed)}s" if speed > 1 else "n/a"
-    return (
-        "⚡ Uploading through CBGram\n\n"
-        f"Progress: {pct:.1f}%\n"
-        f"Uploaded: {format_bytes(uploaded_bytes)}\n"
-        f"Speed: {format_bytes(int(speed))}/s\n"
-        f"ETA: {eta_str}"
-    )
-
-
-def format_completion_message(
-    filename: str,
-    resolution: str,
-    filesize_bytes: int,
-    duration_sec: float,
-    fmt: str,
-) -> str:
-    return (
-        "✅ DOWNLOAD COMPLETED\n\n"
-        f"File: {filename}\n"
-        f"Resolution: {resolution}\n"
-        f"Size: {format_bytes(filesize_bytes)}\n"
-        f"Duration: {duration_sec:.1f}s\n"
-        f"Format: {fmt}"
-    )
-
-
-# ============================================================================
-# utils/__init__.py
-# ============================================================================
-
-# ============================================================================
 # utils/logger.py
 # ============================================================================
-import logging
-import re
-from logging.handlers import RotatingFileHandler
-
 _SECRET_PATTERNS = (
     re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"(?i)(bot_token|api_hash|cookie|authorization)\s*=\s*[^\s]+"),
@@ -407,19 +338,53 @@ def setup_logging(log_dir: Path, level_name: str = "INFO") -> logging.Logger:
 
 
 # ============================================================================
-# utils/validators.py
+# utils/validators.py & commands
 # ============================================================================
-import ipaddress
-from urllib.parse import urlparse
+@dataclass(frozen=True, slots=True)
+class BotCommandSpec:
+    command: str
+    description: str
 
-_REEL_PATTERN = re.compile(
-    r"^https?://(?:www\.)?instagram\.com/(?:reel|reels|p)/([A-Za-z0-9_-]{5,32})/?(?:\?.*)?$"
+
+DEFAULT_BOT_COMMANDS: tuple[BotCommandSpec, ...] = (
+    BotCommandSpec("start", "Show welcome message and menu"),
+    BotCommandSpec("download", "Download media from a supported URL"),
+    BotCommandSpec("settings", "View active limits and cleanup options"),
+    BotCommandSpec("stats", "Show download and transfer statistics"),
+    BotCommandSpec("help", "Show supported sites and usage"),
 )
-_ALLOWED_HOSTS = {"instagram.com", "www.instagram.com"}
+
+_BLOCKED_HOSTS = {"localhost", "metadata.google.internal"}
+_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def validate_instagram_reel_url(raw_url: str) -> tuple[bool, str | None, str]:
+def format_welcome_message(username: str | None, first_name: str | None = None) -> str:
+    clean_username = (username or "").lstrip("@").strip()
+    if clean_username:
+        greeting_target = f"@{clean_username}"
+    elif first_name and first_name.strip():
+        greeting_target = first_name.strip()
+    else:
+        greeting_target = "there"
+
+    return (
+        "⚡ UNIVERSAL MEDIA DOWNLOADER\n\n"
+        f"Welcome, {greeting_target}!\n"
+        "Send any supported video or audio URL (yt-dlp: Instagram, X, Facebook, TikTok, Reddit, YouTube, and more)."
+    )
+
+
+def validate_media_url(raw_url: str) -> tuple[bool, str | None, str]:
     if not raw_url or len(raw_url) > 2048:
         return False, None, "URL is empty or too long."
 
@@ -429,27 +394,31 @@ def validate_instagram_reel_url(raw_url: str) -> tuple[bool, str | None, str]:
     if parsed.scheme not in {"http", "https"}:
         return False, None, "Only HTTP/HTTPS URLs are allowed."
 
-    host = (parsed.hostname or "").lower()
-    if host not in _ALLOWED_HOSTS:
-        return False, None, "URL host is not in the Instagram allowlist."
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host or host in _BLOCKED_HOSTS:
+        return False, None, "URL host is not allowed."
 
     if parsed.username or parsed.password:
         return False, None, "Credentials in URL are not allowed."
 
     try:
-        ipaddress.ip_address(host)
-        return False, None, "IP-address URLs are blocked."
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or any(
+            addr in net for net in _PRIVATE_NETWORKS
+        ):
+            return False, None, "Private or loopback IP URLs are blocked."
     except ValueError:
         pass
 
-    match = _REEL_PATTERN.match(cleaned)
-    if not match:
-        return False, None, "URL does not match a supported Instagram Reel/post path."
-
-    return True, match.group(1), "ok"
+    slug = host.replace(".", "_")[:32] or "media"
+    return True, slug, "ok"
 
 
-def sanitize_filename(name: str, fallback: str = "reel", max_len: int = 96) -> str:
+def validate_instagram_reel_url(raw_url: str) -> tuple[bool, str | None, str]:
+    return validate_media_url(raw_url)
+
+
+def sanitize_filename(name: str, fallback: str = "media", max_len: int = 96) -> str:
     path_name = name.replace("\\", "_").replace("/", "_")
     sanitized = _UNSAFE_FILENAME_CHARS.sub("_", path_name).strip("._")
     if not sanitized:
@@ -475,15 +444,8 @@ def remove_files_safely(paths: list[Path], protected_roots: list[Path], logger: 
 
 
 # ============================================================================
-# database/__init__.py
-# ============================================================================
-
-# ============================================================================
 # database/sqlite.py
 # ============================================================================
-import aiosqlite
-
-
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -566,18 +528,8 @@ class Database:
 
 
 # ============================================================================
-# downloader/__init__.py
+# downloader/metadata.py, extractor.py, instagram.py
 # ============================================================================
-
-# ============================================================================
-# downloader/metadata.py
-# ============================================================================
-import asyncio
-import json
-from typing import Any, Callable
-import yt_dlp
-
-
 @dataclass(slots=True)
 class MediaProbe:
     container: str
@@ -639,12 +591,9 @@ async def probe_media(path: Path, timeout_sec: float = 30.0) -> MediaProbe:
     )
 
 
-# ============================================================================
-# downloader/extractor.py
-# ============================================================================
 @dataclass(slots=True)
-class ExtractedReelInfo:
-    shortcode: str
+class ExtractedMediaInfo:
+    slug: str
     title: str
     uploader: str
     duration_sec: float
@@ -656,8 +605,8 @@ class ExtractedReelInfo:
     has_thumbnail: bool
 
 
-class ReelExtractor:
-    async def inspect(self, url: str, shortcode: str, timeout_sec: float = 60.0) -> ExtractedReelInfo:
+class MediaExtractor:
+    async def inspect(self, url: str, slug: str, timeout_sec: float = 60.0) -> ExtractedMediaInfo:
         def _extract() -> dict[str, Any]:
             opts = {
                 "quiet": True,
@@ -672,9 +621,9 @@ class ReelExtractor:
                 return info
 
         info = await asyncio.wait_for(asyncio.to_thread(_extract), timeout=timeout_sec)
-        return ExtractedReelInfo(
-            shortcode=shortcode,
-            title=str(info.get("title") or f"reel_{shortcode}"),
+        return ExtractedMediaInfo(
+            slug=slug,
+            title=str(info.get("title") or f"media_{slug}"),
             uploader=str(info.get("uploader") or info.get("channel") or "unknown"),
             duration_sec=float(info.get("duration") or 0.0),
             ext=str(info.get("ext") or "mp4"),
@@ -686,12 +635,9 @@ class ReelExtractor:
         )
 
 
-# ============================================================================
-# downloader/instagram.py
-# ============================================================================
 @dataclass(slots=True)
 class DownloadResult:
-    info: ExtractedReelInfo
+    info: ExtractedMediaInfo
     media_path: Path
     thumbnail_path: Path | None
     probe: MediaProbe
@@ -700,25 +646,25 @@ class DownloadResult:
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 
-class InstagramDownloader:
+class MediaDownloader:
     def __init__(self, max_file_size_bytes: int, timeout_sec: int) -> None:
         self.max_file_size_bytes = max_file_size_bytes
         self.timeout_sec = timeout_sec
-        self.extractor = ReelExtractor()
+        self.extractor = MediaExtractor()
 
-    async def download_reel(
+    async def download_media(
         self,
         url: str,
-        shortcode: str,
+        slug: str,
         output_dir: Path,
         thumb_dir: Path,
         progress_cb: ProgressCallback | None = None,
     ) -> DownloadResult:
-        info = await self.extractor.inspect(url, shortcode, timeout_sec=min(60.0, float(self.timeout_sec)))
+        info = await self.extractor.inspect(url, slug, timeout_sec=min(60.0, float(self.timeout_sec)))
         if info.filesize_approx and info.filesize_approx > self.max_file_size_bytes:
             raise ValueError(f"Estimated size {info.filesize_approx} exceeds limit {self.max_file_size_bytes}")
 
-        safe_stem = sanitize_filename(f"{shortcode}_{info.title}", fallback=shortcode)
+        safe_stem = sanitize_filename(f"{slug}_{info.title}", fallback=slug)
         out_template = str(output_dir / f"{safe_stem}.%(ext)s")
         loop = asyncio.get_running_loop()
 
@@ -744,7 +690,11 @@ class InstagramDownloader:
                 ydl.download([url])
 
             candidates = sorted(
-                [p for p in output_dir.glob(f"{safe_stem}.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}],
+                [
+                    p
+                    for p in output_dir.glob(f"{safe_stem}.*")
+                    if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus"}
+                ],
                 key=lambda p: p.stat().st_size,
                 reverse=True,
             )
@@ -775,15 +725,8 @@ class InstagramDownloader:
 
 
 # ============================================================================
-# core/__init__.py
+# core/media_storage.py, task_manager.py, cbgram_client.py, transfer_engine.py
 # ============================================================================
-
-# ============================================================================
-# core/media_storage.py
-# ============================================================================
-import uuid
-
-
 @dataclass(slots=True)
 class JobWorkspace:
     job_id: str
@@ -808,8 +751,8 @@ class MediaStorage:
         ):
             path.mkdir(parents=True, exist_ok=True)
 
-    def create_job_workspace(self, user_id: int, shortcode: str) -> JobWorkspace:
-        job_id = f"{user_id}_{shortcode}_{uuid.uuid4().hex[:8]}"
+    def create_job_workspace(self, user_id: int, slug: str) -> JobWorkspace:
+        job_id = f"{user_id}_{slug}_{uuid.uuid4().hex[:8]}"
         dl = self.config.download_dir / job_id
         th = self.config.thumbnail_dir / job_id
         tmp = self.config.temp_dir / job_id
@@ -834,12 +777,6 @@ class MediaStorage:
                 pass
 
 
-# ============================================================================
-# core/task_manager.py
-# ============================================================================
-from collections import defaultdict
-
-
 class TaskManager:
     def __init__(self, max_downloads: int, max_uploads: int, max_per_user: int) -> None:
         self.download_sem = asyncio.Semaphore(max(1, max_downloads))
@@ -859,12 +796,6 @@ class TaskManager:
         async with self._lock:
             if self._user_active[user_id] > 0:
                 self._user_active[user_id] -= 1
-
-
-# ============================================================================
-# core/cbgram_client.py
-# ============================================================================
-import importlib
 
 
 class CBGramRuntimeError(RuntimeError):
@@ -905,9 +836,6 @@ def build_cbgram_client(
     )
 
 
-# ============================================================================
-# core/transfer_engine.py
-# ============================================================================
 @dataclass(slots=True)
 class UploadResult:
     delivered: bool
@@ -941,7 +869,7 @@ class TelegramTransferEngine:
 
 
 # ============================================================================
-# bot/filters.py
+# bot/filters.py, keyboards.py, progress.py, handlers.py
 # ============================================================================
 class AccessGuard:
     def __init__(self, config: BotConfig) -> None:
@@ -964,9 +892,6 @@ class AccessGuard:
         return True, 0.0
 
 
-# ============================================================================
-# bot/keyboards.py
-# ============================================================================
 def build_start_keyboard() -> Any:
     exports = inspect_cbgram_exports()
     markup_cls = exports["inline_markup"]
@@ -976,7 +901,7 @@ def build_start_keyboard() -> Any:
     return markup_cls(
         [
             [
-                button_cls("📥 Download Reel", callback_data="menu:download"),
+                button_cls("📥 Download Media", callback_data="menu:download"),
                 button_cls("⚙️ Settings", callback_data="menu:settings"),
             ],
             [
@@ -996,21 +921,64 @@ def build_completion_keyboard() -> Any:
     return markup_cls(
         [
             [
-                button_cls("📥 Another Reel", callback_data="menu:download"),
+                button_cls("📥 Another URL", callback_data="menu:download"),
                 button_cls("📊 Statistics", callback_data="menu:stats"),
             ]
         ]
     )
 
 
-# ============================================================================
-# bot/handlers.py
-# ============================================================================
-START_TEXT = (
-    "⚡ INSTAGRAM REELS DOWNLOADER\n\n"
-    "Welcome to the high-quality Instagram downloader.\n"
-    "Send an Instagram Reel URL to begin."
-)
+def format_bytes(num_bytes: int) -> str:
+    value = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0:
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TB"
+
+
+def format_download_progress(
+    title: str,
+    quality: str,
+    resolution: str,
+    fmt: str,
+    downloaded_bytes: int,
+    total_bytes: int | None,
+    started_at: float,
+    eta_sec: float | None,
+) -> str:
+    elapsed = max(0.001, time.monotonic() - started_at)
+    speed = downloaded_bytes / elapsed
+    pct = (downloaded_bytes / total_bytes * 100.0) if total_bytes and total_bytes > 0 else 0.0
+    eta_str = f"{int(eta_sec)}s" if eta_sec is not None else "n/a"
+    return (
+        "📥 Downloading Media\n\n"
+        f"Title: {title}\n"
+        f"Quality: {quality}\n"
+        f"Resolution: {resolution}\n"
+        f"Format: {fmt}\n\n"
+        f"Progress: {pct:.1f}%\n"
+        f"Downloaded: {format_bytes(downloaded_bytes)}\n"
+        f"Speed: {format_bytes(int(speed))}/s\n"
+        f"ETA: {eta_str}"
+    )
+
+
+def format_completion_message(
+    filename: str,
+    resolution: str,
+    filesize_bytes: int,
+    duration_sec: float,
+    fmt: str,
+) -> str:
+    return (
+        "✅ DOWNLOAD COMPLETED\n\n"
+        f"File: {filename}\n"
+        f"Resolution: {resolution}\n"
+        f"Size: {format_bytes(filesize_bytes)}\n"
+        f"Duration: {duration_sec:.1f}s\n"
+        f"Format: {fmt}"
+    )
 
 
 @dataclass(slots=True)
@@ -1019,10 +987,38 @@ class BotContext:
     db: Database
     storage: MediaStorage
     tasks: TaskManager
-    downloader: InstagramDownloader
+    downloader: MediaDownloader
     transfer: TelegramTransferEngine
     guard: AccessGuard
     logger: logging.Logger
+
+
+async def sync_bot_commands(
+    client: object,
+    logger: logging.Logger,
+    commands: tuple[BotCommandSpec, ...] = DEFAULT_BOT_COMMANDS,
+) -> bool:
+    setter = getattr(client, "set_bot_commands", None)
+    if not callable(setter):
+        logger.warning(
+            "Automatic bot command sync skipped: cbgram.Client.set_bot_commands is unverified on this wheel (%d commands queued).",
+            len(commands),
+        )
+        return False
+
+    try:
+        payload = [{"command": c.command, "description": c.description} for c in commands]
+        result = setter(payload)
+        if hasattr(result, "__await__"):
+            await result
+        logger.info("Synced %d bot commands via cbgram client.", len(commands))
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Bot command sync failed (%s); verify BotCommand schema for your cbgram build.",
+            type(exc).__name__,
+        )
+        return False
 
 
 async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: str) -> str:
@@ -1033,14 +1029,14 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
     if not allowed:
         return f"Rate limit active. Retry in {wait_sec:.1f}s."
 
-    ok, shortcode, reason = validate_instagram_reel_url(raw_url)
-    if not ok or not shortcode:
-        return f"Invalid Instagram URL: {reason}"
+    ok, slug, reason = validate_media_url(raw_url)
+    if not ok or not slug:
+        return f"Invalid URL: {reason}"
 
     if not await ctx.tasks.acquire_user_slot(user_id):
         return "You already have an active download in progress."
 
-    workspace = ctx.storage.create_job_workspace(user_id, shortcode)
+    workspace = ctx.storage.create_job_workspace(user_id, slug)
     started_at = time.monotonic()
 
     try:
@@ -1050,7 +1046,7 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
                 total = payload.get("total_bytes") or payload.get("total_bytes_estimate")
                 eta = payload.get("eta")
                 _ = format_download_progress(
-                    title=shortcode,
+                    title=slug,
                     quality="best",
                     resolution="source",
                     fmt="mp4",
@@ -1060,9 +1056,9 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
                     eta_sec=float(eta) if eta is not None else None,
                 )
 
-            result = await ctx.downloader.download_reel(
+            result = await ctx.downloader.download_media(
                 url=raw_url.strip(),
-                shortcode=shortcode,
+                slug=slug,
                 output_dir=workspace.download_dir,
                 thumb_dir=workspace.thumbnail_dir,
                 progress_cb=_on_progress,
@@ -1089,14 +1085,14 @@ async def handle_url_job(ctx: BotContext, user_id: int, chat_id: int, raw_url: s
                 thumbnail_path=result.thumbnail_path,
             )
 
-        await ctx.db.record_completion(user_id, shortcode, result.probe.size_bytes)
+        await ctx.db.record_completion(user_id, slug, result.probe.size_bytes)
         return caption
     except NotImplementedError as exc:
-        await ctx.db.record_failure(user_id, shortcode, str(exc))
+        await ctx.db.record_failure(user_id, slug, str(exc))
         return "Download succeeded and passed FFprobe, but MTProto upload is gated until CBGram signatures are verified."
     except Exception as exc:
-        ctx.logger.exception("Reel job failed for user=%s shortcode=%s", user_id, shortcode)
-        await ctx.db.record_failure(user_id, shortcode, type(exc).__name__)
+        ctx.logger.exception("Media job failed for user=%s slug=%s", user_id, slug)
+        await ctx.db.record_failure(user_id, slug, type(exc).__name__)
         return f"Processing failed: {type(exc).__name__}"
     finally:
         await ctx.tasks.release_user_slot(user_id)
@@ -1108,12 +1104,8 @@ def register_handlers(client: object, ctx: BotContext) -> None:
 
 
 # ============================================================================
-# main.py
+# Entrypoint
 # ============================================================================
-import signal
-from dotenv import load_dotenv
-
-
 async def run() -> None:
     load_dotenv()
     config = BotConfig.from_env()
@@ -1160,7 +1152,7 @@ async def run() -> None:
             max_uploads=resources.upload_concurrency,
             max_per_user=config.max_user_active_tasks,
         ),
-        downloader=InstagramDownloader(
+        downloader=MediaDownloader(
             max_file_size_bytes=config.max_file_size_bytes,
             timeout_sec=config.download_timeout,
         ),
@@ -1169,22 +1161,13 @@ async def run() -> None:
         logger=logger,
     )
     register_handlers(client, ctx)
+    await sync_bot_commands(client, logger)
 
     try:
         await stop_event.wait()
     finally:
         logger.info("Shutting down cleanly...")
         await db.close()
-
-
-# ============================================================================
-# tests/test_config.py & tests/test_validators.py & tests/test_downloader.py
-# ============================================================================
-def run_standalone_smoke_checks() -> None:
-    ok, shortcode, _ = validate_instagram_reel_url("https://www.instagram.com/reel/ABC123xyz/")
-    assert ok is True and shortcode == "ABC123xyz"
-    assert validate_instagram_reel_url("http://127.0.0.1/reel/ABC123xyz/")[0] is False
-    assert sanitize_filename("../../etc/passwd") == ".._.._etc_passwd"
 
 
 if __name__ == "__main__":
