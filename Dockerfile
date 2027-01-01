@@ -1,34 +1,46 @@
-# Dockerfile
-FROM python:3.12-slim
+import os
+from urllib.parse import urljoin
+from telegram.ext import Application
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    RENDER_DISK_PATH=/var/data/media_bot \
-    WEBHOOK_PATH=webhook \
-    PORT=10000
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "webhook").strip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
 
-WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    libarchive-tools \
-    unar \
-    && rm -rf /var/lib/apt/lists/*
+def build_webhook_endpoint() -> str:
+    if not WEBHOOK_URL:
+        return ""
+    if WEBHOOK_URL.endswith(f"/{WEBHOOK_PATH}"):
+        return WEBHOOK_URL
+    return urljoin(f"{WEBHOOK_URL}/", WEBHOOK_PATH)
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+async def post_init(app: Application) -> None:
+    endpoint = build_webhook_endpoint()
+    if endpoint:
+        kwargs = {
+            "url": endpoint,
+            "drop_pending_updates": True,
+        }
+        if WEBHOOK_SECRET:
+            kwargs["secret_token"] = WEBHOOK_SECRET
+        await app.bot.set_webhook(**kwargs)
 
-RUN mkdir -p \
-    /var/data/media_bot/prime \
-    /var/data/media_bot/netflix/mobile \
-    /var/data/media_bot/netflix/standard_with_ads \
-    /var/data/media_bot/netflix/standard \
-    /var/data/media_bot/netflix/premium \
-    /var/data/media_bot/uploads \
-    /var/data/media_bot/extracted
 
-EXPOSE 10000
-
-CMD ["python", "bot.py"]
+def run_bot(app: Application) -> None:
+    endpoint = build_webhook_endpoint()
+    if endpoint:
+        kwargs = {
+            "listen": "0.0.0.0",
+            "port": PORT,
+            "url_path": WEBHOOK_PATH,
+            "webhook_url": endpoint,
+            "drop_pending_updates": True,
+        }
+        if WEBHOOK_SECRET:
+            kwargs["secret_token"] = WEBHOOK_SECRET
+        app.run_webhook(**kwargs)
+    else:
+        app.run_polling(drop_pending_updates=True)
