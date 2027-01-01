@@ -1,6 +1,4 @@
-cbgram==3.1.10
-cbcrypto==0.8.3
-yt-dlp==2026.12.12
-python-dotenv==1.2.5
-aiofiles==25.1.0
-aiosqlite==0.22.1
+# requirements.txt
+python-telegram-bot>=21.6
+requests>=2.32.3
+urllib3>=2.2.3
